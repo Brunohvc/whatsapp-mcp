@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"math/rand"
@@ -221,7 +222,24 @@ func newMediaHTTPClient(timeout time.Duration) *http.Client {
 	return &http.Client{Transport: transport, Timeout: timeout}
 }
 
+// sendTimeout bounds one /api/send (media upload + send). Without it, on 25/10/2026 a websocket write stuck after a
+// reconnect held two group sends for 90 minutes; they went out late, after the caller had given up and logged nothing.
+// It stays under the 120 s the pechinchao script waits, so the caller always gets a clear answer.
+const sendTimeout = 100 * time.Second
+
 func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message string, mediaPath string) (bool, string) {
+	ctx, cancel := context.WithTimeout(context.Background(), sendTimeout)
+	defer cancel()
+	ok, result := sendWithContext(ctx, client, recipient, message, mediaPath)
+	if !ok && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		// The connection is alive for reads but not for writes: drop it so whatsmeow reconnects and the next send works
+		go client.ResetConnection()
+		result += " (timed out; connection reset)"
+	}
+	return ok, result
+}
+
+func sendWithContext(ctx context.Context, client *whatsmeow.Client, recipient string, message string, mediaPath string) (bool, string) {
 	if !client.IsConnected() {
 		return false, "Not connected to WhatsApp"
 	}
@@ -301,7 +319,7 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 		}
 
 		// Upload media to WhatsApp servers
-		resp, err := client.Upload(context.Background(), mediaData, mediaType)
+		resp, err := client.Upload(ctx, mediaData, mediaType)
 		if err != nil {
 			return false, fmt.Sprintf("Error uploading media: %v", err)
 		}
@@ -380,7 +398,7 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 	}
 
 	// Send message
-	_, err = client.SendMessage(context.Background(), recipientJID, msg)
+	_, err = client.SendMessage(ctx, recipientJID, msg)
 
 	if err != nil {
 		return false, fmt.Sprintf("Error sending message: %v", err)
