@@ -1016,6 +1016,43 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 		})
 	})
 
+	// Handler for a group's invite link; reset revokes the current link and returns a new one
+	http.HandleFunc("/api/group/invite", func(w http.ResponseWriter, r *http.Request) {
+		// Only allow POST requests
+		if r.Method != http.MethodPost {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+
+		var req struct {
+			JID   string `json:"jid"`
+			Reset bool   `json:"reset"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.JID == "" {
+			http.Error(w, "JID is required", http.StatusBadRequest)
+			return
+		}
+
+		jid, err := types.ParseJID(req.JID)
+		if err != nil || jid.Server != types.GroupServer {
+			http.Error(w, "JID must be a group (@g.us)", http.StatusBadRequest)
+			return
+		}
+
+		link, err := client.GetGroupInviteLink(context.Background(), jid, req.Reset)
+		if err != nil {
+			http.Error(w, fmt.Sprintf("Failed to get invite link: %v", err), http.StatusInternalServerError)
+			return
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"jid":         jid.String(),
+			"invite_link": link,
+			"reset":       req.Reset,
+		})
+	})
+
 	// Handler for joining a group by invite link (chat.whatsapp.com/<code>); preview only reads the group info
 	http.HandleFunc("/api/group/join", func(w http.ResponseWriter, r *http.Request) {
 		// Only allow POST requests
