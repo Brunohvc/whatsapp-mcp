@@ -237,13 +237,31 @@ const sendTimeout = 100 * time.Second
 func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message string, mediaPath string) (bool, string) {
 	ctx, cancel := context.WithTimeout(context.Background(), sendTimeout)
 	defer cancel()
-	ok, result := sendWithContext(ctx, client, recipient, message, mediaPath)
-	if !ok && errors.Is(ctx.Err(), context.DeadlineExceeded) {
-		// The connection is alive for reads but not for writes: drop it so whatsmeow reconnects and the next send works
-		go client.ResetConnection()
-		result += " (timed out; connection reset)"
+	type sendResult struct {
+		ok     bool
+		result string
 	}
-	return ok, result
+	done := make(chan sendResult, 1)
+	go func() {
+		ok, result := sendWithContext(ctx, client, recipient, message, mediaPath)
+		done <- sendResult{ok, result}
+	}()
+	select {
+	case r := <-done:
+		if !r.ok && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			// The connection is alive for reads but not for writes: drop it so whatsmeow reconnects and the next send works
+			go client.ResetConnection()
+			r.result += " (timed out; connection reset)"
+		}
+		return r.ok, r.result
+	case <-ctx.Done():
+		// On 28/10/2026 the media_conn query got stuck writing to the websocket, which ignores ctx, while holding
+		// whatsmeow's mediaConnLock: this send never returned and every upload after it waited on the lock for hours.
+		// Answer the caller now and drop the connection, which fails the stuck write and frees the lock. The send
+		// goroutine then sees the expired ctx, so it cannot go out late.
+		go client.ResetConnection()
+		return false, fmt.Sprintf("send stuck for %s; connection reset", sendTimeout)
+	}
 }
 
 func sendWithContext(ctx context.Context, client *whatsmeow.Client, recipient string, message string, mediaPath string) (bool, string) {
