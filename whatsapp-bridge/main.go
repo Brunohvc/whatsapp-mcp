@@ -1085,6 +1085,92 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 		})
 	})
 
+	// Handler for changing group members: add, remove, promote (to admin) or demote
+	http.HandleFunc("/api/group/participants", func(w http.ResponseWriter, r *http.Request) {
+		// Only allow POST requests
+		if r.Method != http.MethodPost {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+
+		var req struct {
+			JID          string   `json:"jid"`
+			Participants []string `json:"participants"`
+			Action       string   `json:"action"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.JID == "" || len(req.Participants) == 0 {
+			http.Error(w, "JID and participants are required", http.StatusBadRequest)
+			return
+		}
+
+		acoes := map[string]whatsmeow.ParticipantChange{
+			"add":     whatsmeow.ParticipantChangeAdd,
+			"remove":  whatsmeow.ParticipantChangeRemove,
+			"promote": whatsmeow.ParticipantChangePromote,
+			"demote":  whatsmeow.ParticipantChangeDemote,
+		}
+		acao, ok := acoes[req.Action]
+		if !ok {
+			http.Error(w, "action must be add, remove, promote or demote", http.StatusBadRequest)
+			return
+		}
+
+		jid, err := types.ParseJID(req.JID)
+		if err != nil || jid.Server != types.GroupServer {
+			http.Error(w, "JID must be a group (@g.us)", http.StatusBadRequest)
+			return
+		}
+		var membros []types.JID
+		for _, m := range req.Participants {
+			membro, err := types.ParseJID(m)
+			if err != nil {
+				http.Error(w, fmt.Sprintf("Invalid participant %s", m), http.StatusBadRequest)
+				return
+			}
+			membros = append(membros, membro)
+		}
+
+		resultado, err := client.UpdateGroupParticipants(context.Background(), jid, membros, acao)
+		if err != nil {
+			http.Error(w, fmt.Sprintf("Failed to update participants: %v", err), http.StatusInternalServerError)
+			return
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]interface{}{"jid": jid.String(), "participants": resultado})
+	})
+
+	// Handler for leaving a group; a group left by its only member is gone
+	http.HandleFunc("/api/group/leave", func(w http.ResponseWriter, r *http.Request) {
+		// Only allow POST requests
+		if r.Method != http.MethodPost {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+
+		var req struct {
+			JID string `json:"jid"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.JID == "" {
+			http.Error(w, "JID is required", http.StatusBadRequest)
+			return
+		}
+
+		jid, err := types.ParseJID(req.JID)
+		if err != nil || jid.Server != types.GroupServer {
+			http.Error(w, "JID must be a group (@g.us)", http.StatusBadRequest)
+			return
+		}
+
+		if err := client.LeaveGroup(context.Background(), jid); err != nil {
+			http.Error(w, fmt.Sprintf("Failed to leave group: %v", err), http.StatusInternalServerError)
+			return
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]interface{}{"jid": jid.String(), "left": true})
+	})
+
 	// Handler for joining a group by invite link (chat.whatsapp.com/<code>); preview only reads the group info
 	http.HandleFunc("/api/group/join", func(w http.ResponseWriter, r *http.Request) {
 		// Only allow POST requests
