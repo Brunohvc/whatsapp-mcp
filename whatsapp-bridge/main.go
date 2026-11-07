@@ -1035,16 +1035,17 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]interface{}{
-			"success":         len(errs) == 0,
-			"errors":          errs,
-			"jid":             current.JID.String(),
-			"name":            current.Name,
-			"join_approval":   current.IsJoinApprovalRequired,
-			"member_add_mode": current.MemberAddMode,
-			"admin_edit_only": current.IsLocked,
-			"admin_send_only": current.IsAnnounce,
-			"description":     current.Topic,
-			"participants":    len(current.Participants),
+			"success":          len(errs) == 0,
+			"errors":           errs,
+			"jid":              current.JID.String(),
+			"name":             current.Name,
+			"join_approval":    current.IsJoinApprovalRequired,
+			"member_add_mode":  current.MemberAddMode,
+			"admin_edit_only":  current.IsLocked,
+			"admin_send_only":  current.IsAnnounce,
+			"description":      current.Topic,
+			"participants":     len(current.Participants),
+			"participant_jids": participantJIDs(current.Participants),
 		})
 	})
 
@@ -1874,4 +1875,13 @@ func placeholderWaveform(duration uint32) []byte {
 	}
 
 	return waveform
+}
+
+// participantJIDs lists who is in the group, so members can be removed before leaving
+func participantJIDs(ps []types.GroupParticipant) []map[string]interface{} {
+	lista := make([]map[string]interface{}, 0, len(ps))
+	for _, p := range ps {
+		lista = append(lista, map[string]interface{}{"jid": p.JID.String(), "phone": p.PhoneNumber.String(), "admin": p.IsAdmin, "super_admin": p.IsSuperAdmin})
+	}
+	return lista
 }
