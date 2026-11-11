@@ -1050,6 +1050,24 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 	})
 
 	// Handler for a group's invite link; reset revokes the current link and returns a new one
+	// Handler that lists every group the account is in (straight from WhatsApp) and records the ones the
+	// local store has never seen, since a chat only lands in the store when a message arrives in it
+	http.HandleFunc("/api/groups", func(w http.ResponseWriter, r *http.Request) {
+		groups, err := client.GetJoinedGroups(context.Background())
+		if err != nil {
+			http.Error(w, fmt.Sprintf("Failed to list groups: %v", err), http.StatusInternalServerError)
+			return
+		}
+		out := make([]map[string]interface{}, 0, len(groups))
+		for _, g := range groups {
+			messageStore.db.Exec("INSERT OR IGNORE INTO chats (jid, name, last_message_time) VALUES (?, ?, ?)", g.JID.String(), g.Name, time.Time{})
+			messageStore.db.Exec("UPDATE chats SET name = ? WHERE jid = ? AND (name IS NULL OR name = '' OR name = ?)", g.Name, g.JID.String(), g.JID.User)
+			out = append(out, map[string]interface{}{"jid": g.JID.String(), "name": g.Name, "participants": len(g.Participants)})
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(out)
+	})
+
 	http.HandleFunc("/api/group/invite", func(w http.ResponseWriter, r *http.Request) {
 		// Only allow POST requests
 		if r.Method != http.MethodPost {
