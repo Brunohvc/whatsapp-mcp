@@ -921,6 +921,81 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 		})
 	})
 
+	// Handler for linking existing groups to a community; each group is reported on its own
+	http.HandleFunc("/api/community/link", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+
+		var req struct {
+			Community string   `json:"community"`
+			Groups    []string `json:"groups"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Community == "" || len(req.Groups) == 0 {
+			http.Error(w, "Community and groups are required", http.StatusBadRequest)
+			return
+		}
+
+		parent, err := types.ParseJID(req.Community)
+		if err != nil || parent.Server != types.GroupServer {
+			http.Error(w, "Community must be a group JID (@g.us)", http.StatusBadRequest)
+			return
+		}
+
+		ctx := context.Background()
+		results := make([]map[string]interface{}, 0, len(req.Groups))
+		for _, g := range req.Groups {
+			child, err := types.ParseJID(g)
+			if err != nil || child.Server != types.GroupServer {
+				results = append(results, map[string]interface{}{"group": g, "success": false, "error": "invalid group JID"})
+				continue
+			}
+			if err := client.LinkGroup(ctx, parent, child); err != nil {
+				results = append(results, map[string]interface{}{"group": g, "success": false, "error": err.Error()})
+				continue
+			}
+			results = append(results, map[string]interface{}{"group": g, "success": true})
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(results)
+	})
+
+	// Handler that lists a community's groups, including its announcement group
+	http.HandleFunc("/api/community/groups", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+
+		var req struct {
+			Community string `json:"community"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Community == "" {
+			http.Error(w, "Community is required", http.StatusBadRequest)
+			return
+		}
+
+		parent, err := types.ParseJID(req.Community)
+		if err != nil || parent.Server != types.GroupServer {
+			http.Error(w, "Community must be a group JID (@g.us)", http.StatusBadRequest)
+			return
+		}
+
+		subs, err := client.GetSubGroups(context.Background(), parent)
+		if err != nil {
+			http.Error(w, fmt.Sprintf("Failed to list community groups: %v", err), http.StatusInternalServerError)
+			return
+		}
+		out := make([]map[string]interface{}, 0, len(subs))
+		for _, s := range subs {
+			out = append(out, map[string]interface{}{"jid": s.JID.String(), "name": s.Name, "announcement": s.IsDefaultSubGroup})
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(out)
+	})
+
 	// Handler for setting a group photo from a local JPEG file
 	http.HandleFunc("/api/group/photo", func(w http.ResponseWriter, r *http.Request) {
 		// Only allow POST requests
