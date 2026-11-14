@@ -1317,6 +1317,50 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 		json.NewEncoder(w).Encode(result)
 	})
 
+	// Handler for marking messages as read (blue ticks). The Claude watcher uses it to show it picked a message up.
+	// sender is only needed in groups; in a direct chat it can be left empty.
+	http.HandleFunc("/api/read", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+
+		var req struct {
+			ChatJID    string   `json:"chat_jid"`
+			Sender     string   `json:"sender"`
+			MessageIDs []string `json:"message_ids"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "Invalid request format", http.StatusBadRequest)
+			return
+		}
+
+		chat, err := types.ParseJID(req.ChatJID)
+		if err != nil || len(req.MessageIDs) == 0 {
+			http.Error(w, "chat_jid and message_ids are required", http.StatusBadRequest)
+			return
+		}
+		sender := types.EmptyJID
+		if req.Sender != "" {
+			if sender, err = types.ParseJID(req.Sender); err != nil {
+				http.Error(w, "invalid sender", http.StatusBadRequest)
+				return
+			}
+		}
+		ids := make([]types.MessageID, len(req.MessageIDs))
+		for i, id := range req.MessageIDs {
+			ids[i] = types.MessageID(id)
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		if err := client.MarkRead(context.Background(), ids, time.Now(), chat, sender); err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			json.NewEncoder(w).Encode(map[string]interface{}{"success": false, "message": err.Error()})
+			return
+		}
+		json.NewEncoder(w).Encode(map[string]interface{}{"success": true})
+	})
+
 	// Handler for downloading media
 	http.HandleFunc("/api/download", func(w http.ResponseWriter, r *http.Request) {
 		// Only allow POST requests
