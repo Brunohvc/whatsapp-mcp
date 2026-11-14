@@ -1,0 +1,7 @@
+estado.json
+estado.json.tmp
+sessoes-remotas.json
+*.log
+.remoto-*.lock
+bin/
+__pycache__/

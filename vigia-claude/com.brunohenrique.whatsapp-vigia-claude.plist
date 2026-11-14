@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Copia de ~/Library/LaunchAgents/com.brunohenrique.whatsapp-vigia-claude.plist -->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.brunohenrique.whatsapp-vigia-claude</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/Users/brunohenrique/whatsapp-mcp/vigia-claude/bin/vigia-claude</string>
+	</array>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>PATH</key>
+		<string>/Users/brunohenrique/.local/bin:/Users/brunohenrique/.nvm/versions/node/v24.22.1/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+		<key>LANG</key>
+		<string>pt_BR.UTF-8</string>
+		<key>PYTHONUTF8</key>
+		<string>1</string>
+	</dict>
+	<key>WorkingDirectory</key>
+	<string>/Users/brunohenrique/whatsapp-mcp/vigia-claude</string>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<true/>
+	<key>ThrottleInterval</key>
+	<integer>10</integer>
+	<key>StandardOutPath</key>
+	<string>/Users/brunohenrique/whatsapp-mcp/vigia-claude/vigia.log</string>
+	<key>StandardErrorPath</key>
+	<string>/Users/brunohenrique/whatsapp-mcp/vigia-claude/vigia.log</string>
+</dict>
+</plist>
