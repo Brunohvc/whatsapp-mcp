@@ -6,9 +6,12 @@ Claude Code deste Mac (claude -p, sempre na mesma sessao); a resposta final volt
 Quando o Bruno pede para executar em outro notebook, o Claude do Mac repassa com remoto.py.
 
 Roda como servico launchd com.brunohenrique.whatsapp-vigia-claude (log em vigia.log).
-"/nova" no zap comeca outra conversa. Assim que pega as mensagens, marca como lidas (tique azul).
+"/nova" no zap comeca outra conversa. Desde 16/11/2026 ele tambem comeca outra sozinho na primeira mensagem do dia
+ou quando o contexto da conversa passa de LIMITE_CONTEXTO (cada mensagem rele a conversa inteira; sessao longa
+gasta muito do limite). Assim que pega as mensagens, marca como lidas (tique azul).
 """
 import contextlib
+import glob
 import json
 import logging
 import os
@@ -33,6 +36,8 @@ CONTEXTO = 6  # mensagens anteriores do chat que vao junto, para ele poder respo
 ESTADO = os.path.join(AQUI, "estado.json")
 INSTRUCOES = os.path.join(AQUI, "instrucoes.md")
 NOVA = {"/nova", "/novo", "nova conversa"}
+LIMITE_CONTEXTO = 250_000  # tokens de contexto da ultima resposta; acima disso a proxima mensagem abre conversa nova
+PROJETOS = os.path.expanduser("~/.claude/projects")
 
 log = logging.getLogger("vigia")
 
@@ -144,6 +149,38 @@ def montar_pedido(msgs, anteriores):
     return "\n".join(linhas)
 
 
+def contexto_da_sessao(sessao):
+    """Tokens de contexto da ultima resposta da sessao, lidos do fim do transcript (0 se nao achar)."""
+    for arq in glob.glob(os.path.join(PROJETOS, "*", f"{sessao}.jsonl")):
+        with open(arq, "rb") as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - 400_000))
+            linhas = f.read().decode("utf-8", "replace").splitlines()
+        for linha in reversed(linhas):
+            if '"usage"' not in linha:
+                continue
+            try:
+                u = json.loads(linha)["message"]["usage"]
+            except (ValueError, KeyError, TypeError):
+                continue
+            return (u.get("input_tokens", 0) + u.get("cache_read_input_tokens", 0)
+                    + u.get("cache_creation_input_tokens", 0))
+    return 0
+
+
+def girar_sessao(estado):
+    """Conversa nova automatica: primeira mensagem do dia ou contexto acima do limite."""
+    hoje = time.strftime("%Y-%m-%d")
+    if estado.get("sessao"):
+        ctx = contexto_da_sessao(estado["sessao"])
+        if estado.get("sessao_dia") != hoje or ctx > LIMITE_CONTEXTO:
+            log.info("conversa nova automatica (sessao de %s, contexto %d tokens)", estado.get("sessao_dia"), ctx)
+            estado["sessao"] = None
+    if not estado.get("sessao"):
+        estado["sessao_dia"] = hoje
+    salvar_estado(estado)
+
+
 def perguntar_ao_claude(pedido, estado):
     base = [
         CLAUDE, "-p",
@@ -207,6 +244,7 @@ def tratar(msgs, anteriores, estado):
             return
         anteriores = []
 
+    girar_sessao(estado)
     pedido = montar_pedido(resto, anteriores)
     log.info("pedido: %s", pedido[-500:].replace("\n", " | "))
     inicio = time.time()
