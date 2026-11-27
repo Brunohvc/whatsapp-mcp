@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image"
+	_ "image/jpeg"
 	"math"
 	"math/rand"
 	"mime"
@@ -218,8 +220,69 @@ type SendMessageRequest struct {
 	Recipient string `json:"recipient"`
 	Message   string `json:"message"`
 	MediaPath string `json:"media_path,omitempty"`
+	// LinkPreview, with no MediaPath, sends the message as text with a link card (see buildLinkPreview)
+	LinkPreview *LinkPreview `json:"link_preview,omitempty"`
 	// Mentions are JIDs (e.g. "123@lid") tagged in the message; the text must carry "@<user>" for each one
 	Mentions []string `json:"mentions,omitempty"`
+}
+
+// LinkPreview is the card under a text message; tapping it opens URL. WhatsApp's own apps build it on the sender's
+// side, so without this the bridge sends a bare link. The image is ours (the product photo), uploaded as a high-quality
+// link thumbnail so the card is the large one, and ThumbPath is the small inline JPEG shown while it loads. The pechinchao
+// groups switched from photo-with-caption to this card on 20/11/2026 to test whether a tappable image sells more.
+type LinkPreview struct {
+	URL         string `json:"url"`
+	Title       string `json:"title"`
+	Description string `json:"description,omitempty"`
+	ImagePath   string `json:"image_path,omitempty"`
+	ThumbPath   string `json:"thumb_path,omitempty"`
+}
+
+// linkPreviewErr prefixes every error raised before anything is sent, so the caller knows it is safe to retry another way
+const linkPreviewErr = "link preview: "
+
+func buildLinkPreview(ctx context.Context, client *whatsmeow.Client, message string, p *LinkPreview) (*waProto.ExtendedTextMessage, error) {
+	if p.URL == "" || !strings.Contains(message, p.URL) {
+		return nil, fmt.Errorf("the url %q is not in the message", p.URL)
+	}
+	ext := &waProto.ExtendedTextMessage{
+		Text:        proto.String(message),
+		MatchedText: proto.String(p.URL),
+		Title:       proto.String(p.Title),
+		PreviewType: waProto.ExtendedTextMessage_NONE.Enum(),
+	}
+	if p.Description != "" {
+		ext.Description = proto.String(p.Description)
+	}
+	if p.ThumbPath != "" {
+		thumb, err := os.ReadFile(p.ThumbPath)
+		if err != nil {
+			return nil, fmt.Errorf("reading thumbnail: %w", err)
+		}
+		ext.JPEGThumbnail = thumb
+	}
+	if p.ImagePath != "" {
+		data, err := os.ReadFile(p.ImagePath)
+		if err != nil {
+			return nil, fmt.Errorf("reading image: %w", err)
+		}
+		cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
+		if err != nil {
+			return nil, fmt.Errorf("reading image size: %w", err)
+		}
+		resp, err := client.Upload(ctx, data, whatsmeow.MediaLinkThumbnail)
+		if err != nil {
+			return nil, fmt.Errorf("uploading image: %w", err)
+		}
+		ext.ThumbnailDirectPath = proto.String(resp.DirectPath)
+		ext.ThumbnailSHA256 = resp.FileSHA256
+		ext.ThumbnailEncSHA256 = resp.FileEncSHA256
+		ext.MediaKey = resp.MediaKey
+		ext.MediaKeyTimestamp = proto.Int64(time.Now().Unix())
+		ext.ThumbnailWidth = proto.Uint32(uint32(cfg.Width))
+		ext.ThumbnailHeight = proto.Uint32(uint32(cfg.Height))
+	}
+	return ext, nil
 }
 
 // Function to send a WhatsApp message
@@ -237,7 +300,7 @@ func newMediaHTTPClient(timeout time.Duration) *http.Client {
 // It stays under the 120 s the pechinchao script waits, so the caller always gets a clear answer.
 const sendTimeout = 100 * time.Second
 
-func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message string, mediaPath string, mentions []string) (bool, string) {
+func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message string, mediaPath string, preview *LinkPreview, mentions []string) (bool, string) {
 	ctx, cancel := context.WithTimeout(context.Background(), sendTimeout)
 	defer cancel()
 	type sendResult struct {
@@ -246,7 +309,7 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 	}
 	done := make(chan sendResult, 1)
 	go func() {
-		ok, result := sendWithContext(ctx, client, recipient, message, mediaPath, mentions)
+		ok, result := sendWithContext(ctx, client, recipient, message, mediaPath, preview, mentions)
 		done <- sendResult{ok, result}
 	}()
 	select {
@@ -267,12 +330,11 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 	}
 }
 
-func sendWithContext(ctx context.Context, client *whatsmeow.Client, recipient string, message string, mediaPath string, mentions []string) (bool, string) {
+func sendWithContext(ctx context.Context, client *whatsmeow.Client, recipient string, message string, mediaPath string, preview *LinkPreview, mentions []string) (bool, string) {
 	var mentionCtx *waProto.ContextInfo
 	if len(mentions) > 0 {
 		mentionCtx = &waProto.ContextInfo{MentionedJID: mentions}
 	}
-
 	if !client.IsConnected() {
 		return false, "Not connected to WhatsApp"
 	}
@@ -300,8 +362,14 @@ func sendWithContext(ctx context.Context, client *whatsmeow.Client, recipient st
 
 	msg := &waProto.Message{}
 
-	// Check if we have media to send
-	if mediaPath != "" {
+	if preview != nil && mediaPath == "" {
+		ext, err := buildLinkPreview(ctx, client, message, preview)
+		if err != nil {
+			return false, linkPreviewErr + err.Error()
+		}
+		ext.ContextInfo = mentionCtx
+		msg.ExtendedTextMessage = ext
+	} else if mediaPath != "" {
 		// Read media file
 		mediaData, err := os.ReadFile(mediaPath)
 		if err != nil {
@@ -435,10 +503,7 @@ func sendWithContext(ctx context.Context, client *whatsmeow.Client, recipient st
 			}
 		}
 	} else if mentionCtx != nil {
-		msg.ExtendedTextMessage = &waProto.ExtendedTextMessage{
-			Text:        proto.String(message),
-			ContextInfo: mentionCtx,
-		}
+		msg.ExtendedTextMessage = &waProto.ExtendedTextMessage{Text: proto.String(message), ContextInfo: mentionCtx}
 	} else {
 		msg.Conversation = proto.String(message)
 	}
@@ -450,6 +515,10 @@ func sendWithContext(ctx context.Context, client *whatsmeow.Client, recipient st
 		return false, fmt.Sprintf("Error sending message: %v", err)
 	}
 
+	if msg.ExtendedTextMessage != nil {
+		// the caller checks this wording to know the card went, not a bare link
+		return true, fmt.Sprintf("Message with link preview sent to %s", recipient)
+	}
 	return true, fmt.Sprintf("Message sent to %s", recipient)
 }
 
@@ -787,7 +856,7 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 		fmt.Println("Received request to send message", req.Message, req.MediaPath)
 
 		// Send the message
-		success, message := sendWhatsAppMessage(client, req.Recipient, req.Message, req.MediaPath, req.Mentions)
+		success, message := sendWhatsAppMessage(client, req.Recipient, req.Message, req.MediaPath, req.LinkPreview, req.Mentions)
 		fmt.Println("Message sent", success, message)
 		// Set response headers
 		w.Header().Set("Content-Type", "application/json")
@@ -1007,6 +1076,49 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 		}
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(out)
+	})
+
+	// Marks messages as read (blue ticks); used by the Mac's zap watcher
+	http.HandleFunc("/api/read", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+
+		var req struct {
+			ChatJID    string   `json:"chat_jid"`
+			Sender     string   `json:"sender"`
+			MessageIDs []string `json:"message_ids"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "Invalid request format", http.StatusBadRequest)
+			return
+		}
+
+		chat, err := types.ParseJID(req.ChatJID)
+		if err != nil || len(req.MessageIDs) == 0 {
+			http.Error(w, "chat_jid and message_ids are required", http.StatusBadRequest)
+			return
+		}
+		sender := types.EmptyJID
+		if req.Sender != "" {
+			if sender, err = types.ParseJID(req.Sender); err != nil {
+				http.Error(w, "invalid sender", http.StatusBadRequest)
+				return
+			}
+		}
+		ids := make([]types.MessageID, len(req.MessageIDs))
+		for i, id := range req.MessageIDs {
+			ids[i] = types.MessageID(id)
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		if err := client.MarkRead(context.Background(), ids, time.Now(), chat, sender); err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			json.NewEncoder(w).Encode(map[string]interface{}{"success": false, "message": err.Error()})
+			return
+		}
+		json.NewEncoder(w).Encode(map[string]interface{}{"success": true})
 	})
 
 	// Handler for setting a group photo from a local JPEG file
@@ -1328,50 +1440,6 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(result)
-	})
-
-	// Handler for marking messages as read (blue ticks). The Claude watcher uses it to show it picked a message up.
-	// sender is only needed in groups; in a direct chat it can be left empty.
-	http.HandleFunc("/api/read", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
-			return
-		}
-
-		var req struct {
-			ChatJID    string   `json:"chat_jid"`
-			Sender     string   `json:"sender"`
-			MessageIDs []string `json:"message_ids"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			http.Error(w, "Invalid request format", http.StatusBadRequest)
-			return
-		}
-
-		chat, err := types.ParseJID(req.ChatJID)
-		if err != nil || len(req.MessageIDs) == 0 {
-			http.Error(w, "chat_jid and message_ids are required", http.StatusBadRequest)
-			return
-		}
-		sender := types.EmptyJID
-		if req.Sender != "" {
-			if sender, err = types.ParseJID(req.Sender); err != nil {
-				http.Error(w, "invalid sender", http.StatusBadRequest)
-				return
-			}
-		}
-		ids := make([]types.MessageID, len(req.MessageIDs))
-		for i, id := range req.MessageIDs {
-			ids[i] = types.MessageID(id)
-		}
-
-		w.Header().Set("Content-Type", "application/json")
-		if err := client.MarkRead(context.Background(), ids, time.Now(), chat, sender); err != nil {
-			w.WriteHeader(http.StatusInternalServerError)
-			json.NewEncoder(w).Encode(map[string]interface{}{"success": false, "message": err.Error()})
-			return
-		}
-		json.NewEncoder(w).Encode(map[string]interface{}{"success": true})
 	})
 
 	// Handler for downloading media
