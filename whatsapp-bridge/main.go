@@ -218,6 +218,8 @@ type SendMessageRequest struct {
 	Recipient string `json:"recipient"`
 	Message   string `json:"message"`
 	MediaPath string `json:"media_path,omitempty"`
+	// Mentions are JIDs (e.g. "123@lid") tagged in the message; the text must carry "@<user>" for each one
+	Mentions []string `json:"mentions,omitempty"`
 }
 
 // Function to send a WhatsApp message
@@ -235,7 +237,7 @@ func newMediaHTTPClient(timeout time.Duration) *http.Client {
 // It stays under the 120 s the pechinchao script waits, so the caller always gets a clear answer.
 const sendTimeout = 100 * time.Second
 
-func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message string, mediaPath string) (bool, string) {
+func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message string, mediaPath string, mentions []string) (bool, string) {
 	ctx, cancel := context.WithTimeout(context.Background(), sendTimeout)
 	defer cancel()
 	type sendResult struct {
@@ -244,7 +246,7 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 	}
 	done := make(chan sendResult, 1)
 	go func() {
-		ok, result := sendWithContext(ctx, client, recipient, message, mediaPath)
+		ok, result := sendWithContext(ctx, client, recipient, message, mediaPath, mentions)
 		done <- sendResult{ok, result}
 	}()
 	select {
@@ -265,7 +267,12 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 	}
 }
 
-func sendWithContext(ctx context.Context, client *whatsmeow.Client, recipient string, message string, mediaPath string) (bool, string) {
+func sendWithContext(ctx context.Context, client *whatsmeow.Client, recipient string, message string, mediaPath string, mentions []string) (bool, string) {
+	var mentionCtx *waProto.ContextInfo
+	if len(mentions) > 0 {
+		mentionCtx = &waProto.ContextInfo{MentionedJID: mentions}
+	}
+
 	if !client.IsConnected() {
 		return false, "Not connected to WhatsApp"
 	}
@@ -360,6 +367,7 @@ func sendWithContext(ctx context.Context, client *whatsmeow.Client, recipient st
 		switch mediaType {
 		case whatsmeow.MediaImage:
 			msg.ImageMessage = &waProto.ImageMessage{
+				ContextInfo:   mentionCtx,
 				Caption:       proto.String(message),
 				Mimetype:      proto.String(mimeType),
 				URL:           &resp.URL,
@@ -425,6 +433,11 @@ func sendWithContext(ctx context.Context, client *whatsmeow.Client, recipient st
 				FileSHA256:    resp.FileSHA256,
 				FileLength:    &resp.FileLength,
 			}
+		}
+	} else if mentionCtx != nil {
+		msg.ExtendedTextMessage = &waProto.ExtendedTextMessage{
+			Text:        proto.String(message),
+			ContextInfo: mentionCtx,
 		}
 	} else {
 		msg.Conversation = proto.String(message)
@@ -774,7 +787,7 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 		fmt.Println("Received request to send message", req.Message, req.MediaPath)
 
 		// Send the message
-		success, message := sendWhatsAppMessage(client, req.Recipient, req.Message, req.MediaPath)
+		success, message := sendWhatsAppMessage(client, req.Recipient, req.Message, req.MediaPath, req.Mentions)
 		fmt.Println("Message sent", success, message)
 		// Set response headers
 		w.Header().Set("Content-Type", "application/json")
