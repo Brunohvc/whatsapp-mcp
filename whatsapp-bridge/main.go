@@ -1605,7 +1605,20 @@ func main() {
 		}
 
 		// Print QR code for pairing with phone
+		// WHATSAPP_PAIR_PHONE (ex.: 5547988884574): também pede um código de pareamento, para aparelho sem câmera
+		// (WhatsApp > Aparelhos conectados > Conectar com número de telefone). O código vai para pair-code.txt.
+		pairPhone := os.Getenv("WHATSAPP_PAIR_PHONE")
+		pairAsked := false
 		for evt := range qrChan {
+			if evt.Event == "code" && pairPhone != "" && !pairAsked {
+				pairAsked = true
+				if code, err := client.PairPhone(context.Background(), pairPhone, true, whatsmeow.PairClientChrome, "Chrome (Windows)"); err != nil {
+					logger.Warnf("Failed to get pairing code: %v", err)
+				} else {
+					fmt.Println("\nPairing code:", code)
+					_ = os.WriteFile("pair-code.txt", []byte(code+"\n"), 0o644)
+				}
+			}
 			if evt.Event == "code" {
 				fmt.Println("\nScan this QR code with your WhatsApp app:")
 				qrterminal.GenerateHalfBlock(evt.Code, qrterminal.L, os.Stdout)
@@ -1615,6 +1628,7 @@ func main() {
 				}
 			} else if evt.Event == "success" {
 				os.Remove("qr.png")
+				os.Remove("pair-code.txt")
 				connected <- true
 				break
 			}
