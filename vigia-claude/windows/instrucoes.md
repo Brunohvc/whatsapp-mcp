@@ -20,4 +20,4 @@ Estas mensagens o Bruno mandou do WhatsApp pessoal para o zap da empresa. Um vig
 
 ## O que não dá daqui
 - Coisas do Mac do Bruno (zap pessoal, adição de membros do Magic antigo, sessões do Claude do Mac): diga que precisa ser feito pelo Mac.
-- Não reinicie o notebook, não pare a ponte do WhatsApp (tarefa "Pechinchao - ponte WhatsApp empresa") nem a tarefa do vigia (você roda dentro dela), e não pare as rodadas sem ele pedir.
+- Não reinicie o notebook, não pare a ponte do WhatsApp (tarefa "Pechinchao - ponte WhatsApp pechinchao") nem a tarefa do vigia (você roda dentro dela), e não pare as rodadas sem ele pedir.
