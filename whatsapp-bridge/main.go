@@ -213,6 +213,7 @@ func extractTextContent(msg *waProto.Message) string {
 type SendMessageResponse struct {
 	Success bool   `json:"success"`
 	Message string `json:"message"`
+	ID      string `json:"id,omitempty"` // id of the sent message (to pin it)
 }
 
 // SendMessageRequest represents the request body for the send message API
@@ -300,17 +301,18 @@ func newMediaHTTPClient(timeout time.Duration) *http.Client {
 // It stays under the 120 s the pechinchao script waits, so the caller always gets a clear answer.
 const sendTimeout = 100 * time.Second
 
-func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message string, mediaPath string, preview *LinkPreview, mentions []string) (bool, string) {
+func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message string, mediaPath string, preview *LinkPreview, mentions []string) (bool, string, string) {
 	ctx, cancel := context.WithTimeout(context.Background(), sendTimeout)
 	defer cancel()
 	type sendResult struct {
 		ok     bool
 		result string
+		id     string
 	}
 	done := make(chan sendResult, 1)
 	go func() {
-		ok, result := sendWithContext(ctx, client, recipient, message, mediaPath, preview, mentions)
-		done <- sendResult{ok, result}
+		ok, result, id := sendWithContext(ctx, client, recipient, message, mediaPath, preview, mentions)
+		done <- sendResult{ok, result, id}
 	}()
 	select {
 	case r := <-done:
@@ -319,24 +321,24 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 			go client.ResetConnection()
 			r.result += " (timed out; connection reset)"
 		}
-		return r.ok, r.result
+		return r.ok, r.result, r.id
 	case <-ctx.Done():
 		// On 28/10/2026 the media_conn query got stuck writing to the websocket, which ignores ctx, while holding
 		// whatsmeow's mediaConnLock: this send never returned and every upload after it waited on the lock for hours.
 		// Answer the caller now and drop the connection, which fails the stuck write and frees the lock. The send
 		// goroutine then sees the expired ctx, so it cannot go out late.
 		go client.ResetConnection()
-		return false, fmt.Sprintf("send stuck for %s; connection reset", sendTimeout)
+		return false, fmt.Sprintf("send stuck for %s; connection reset", sendTimeout), ""
 	}
 }
 
-func sendWithContext(ctx context.Context, client *whatsmeow.Client, recipient string, message string, mediaPath string, preview *LinkPreview, mentions []string) (bool, string) {
+func sendWithContext(ctx context.Context, client *whatsmeow.Client, recipient string, message string, mediaPath string, preview *LinkPreview, mentions []string) (bool, string, string) {
 	var mentionCtx *waProto.ContextInfo
 	if len(mentions) > 0 {
 		mentionCtx = &waProto.ContextInfo{MentionedJID: mentions}
 	}
 	if !client.IsConnected() {
-		return false, "Not connected to WhatsApp"
+		return false, "Not connected to WhatsApp", ""
 	}
 
 	// Create JID for recipient
@@ -350,7 +352,7 @@ func sendWithContext(ctx context.Context, client *whatsmeow.Client, recipient st
 		// Parse the JID string
 		recipientJID, err = types.ParseJID(recipient)
 		if err != nil {
-			return false, fmt.Sprintf("Error parsing JID: %v", err)
+			return false, fmt.Sprintf("Error parsing JID: %v", err), ""
 		}
 	} else {
 		// Create JID from phone number
@@ -365,7 +367,7 @@ func sendWithContext(ctx context.Context, client *whatsmeow.Client, recipient st
 	if preview != nil && mediaPath == "" {
 		ext, err := buildLinkPreview(ctx, client, message, preview)
 		if err != nil {
-			return false, linkPreviewErr + err.Error()
+			return false, linkPreviewErr + err.Error(), ""
 		}
 		ext.ContextInfo = mentionCtx
 		msg.ExtendedTextMessage = ext
@@ -373,7 +375,7 @@ func sendWithContext(ctx context.Context, client *whatsmeow.Client, recipient st
 		// Read media file
 		mediaData, err := os.ReadFile(mediaPath)
 		if err != nil {
-			return false, fmt.Sprintf("Error reading media file: %v", err)
+			return false, fmt.Sprintf("Error reading media file: %v", err), ""
 		}
 
 		// Determine media type and mime type based on file extension
@@ -426,7 +428,7 @@ func sendWithContext(ctx context.Context, client *whatsmeow.Client, recipient st
 		// Upload media to WhatsApp servers
 		resp, err := client.Upload(ctx, mediaData, mediaType)
 		if err != nil {
-			return false, fmt.Sprintf("Error uploading media: %v", err)
+			return false, fmt.Sprintf("Error uploading media: %v", err), ""
 		}
 
 		fmt.Println("Media uploaded", resp)
@@ -457,7 +459,7 @@ func sendWithContext(ctx context.Context, client *whatsmeow.Client, recipient st
 					seconds = analyzedSeconds
 					waveform = analyzedWaveform
 				} else {
-					return false, fmt.Sprintf("Failed to analyze Ogg Opus file: %v", err)
+					return false, fmt.Sprintf("Failed to analyze Ogg Opus file: %v", err), ""
 				}
 			} else {
 				fmt.Printf("Not an Ogg Opus file: %s\n", mimeType)
@@ -509,17 +511,17 @@ func sendWithContext(ctx context.Context, client *whatsmeow.Client, recipient st
 	}
 
 	// Send message
-	_, err = client.SendMessage(ctx, recipientJID, msg)
+	resp, err := client.SendMessage(ctx, recipientJID, msg)
 
 	if err != nil {
-		return false, fmt.Sprintf("Error sending message: %v", err)
+		return false, fmt.Sprintf("Error sending message: %v", err), ""
 	}
 
 	if msg.ExtendedTextMessage != nil {
 		// the caller checks this wording to know the card went, not a bare link
-		return true, fmt.Sprintf("Message with link preview sent to %s", recipient)
+		return true, fmt.Sprintf("Message with link preview sent to %s", recipient), resp.ID
 	}
-	return true, fmt.Sprintf("Message sent to %s", recipient)
+	return true, fmt.Sprintf("Message sent to %s", recipient), resp.ID
 }
 
 // Extract media info from a message
@@ -856,7 +858,7 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 		fmt.Println("Received request to send message", req.Message, req.MediaPath)
 
 		// Send the message
-		success, message := sendWhatsAppMessage(client, req.Recipient, req.Message, req.MediaPath, req.LinkPreview, req.Mentions)
+		success, message, sentID := sendWhatsAppMessage(client, req.Recipient, req.Message, req.MediaPath, req.LinkPreview, req.Mentions)
 		fmt.Println("Message sent", success, message)
 		// Set response headers
 		w.Header().Set("Content-Type", "application/json")
@@ -870,7 +872,77 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 		json.NewEncoder(w).Encode(SendMessageResponse{
 			Success: success,
 			Message: message,
+			ID:      sentID,
 		})
+	})
+
+	// Pin (or unpin) a message for everyone in a chat. duration_secs: 86400, 604800 or 2592000 (30 days, the default
+	// and the longest WhatsApp allows). sender defaults to this account (pinning our own message).
+	http.HandleFunc("/api/message/pin", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		var req struct {
+			ChatJID      string `json:"chat_jid"`
+			MessageID    string `json:"message_id"`
+			Sender       string `json:"sender"`
+			DurationSecs uint32 `json:"duration_secs"`
+			Unpin        bool   `json:"unpin"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.ChatJID == "" || req.MessageID == "" {
+			http.Error(w, "chat_jid and message_id are required", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		falhou := func(m string) {
+			w.WriteHeader(http.StatusInternalServerError)
+			json.NewEncoder(w).Encode(SendMessageResponse{Success: false, Message: m})
+		}
+		chat, err := types.ParseJID(req.ChatJID)
+		if err != nil {
+			falhou(fmt.Sprintf("chat_jid: %v", err))
+			return
+		}
+		if client.Store.ID == nil {
+			falhou("Not connected to WhatsApp")
+			return
+		}
+		sender := client.Store.ID.ToNonAD()
+		if req.Sender != "" {
+			if sender, err = types.ParseJID(req.Sender); err != nil {
+				falhou(fmt.Sprintf("sender: %v", err))
+				return
+			}
+		}
+		pin := &waProto.PinInChatMessage{
+			Key:               client.BuildMessageKey(chat, sender, req.MessageID),
+			Type:              waProto.PinInChatMessage_PIN_FOR_ALL.Enum(),
+			SenderTimestampMS: proto.Int64(time.Now().UnixMilli()),
+		}
+		msg := &waProto.Message{PinInChatMessage: pin}
+		dur := req.DurationSecs
+		if req.Unpin {
+			pin.Type = waProto.PinInChatMessage_UNPIN_FOR_ALL.Enum()
+		} else {
+			if dur == 0 {
+				dur = 30 * 24 * 3600
+			}
+			msg.MessageContextInfo = &waProto.MessageContextInfo{MessageAddOnDurationInSecs: proto.Uint32(dur)}
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
+		resp, err := client.SendMessage(ctx, chat, msg)
+		if err != nil {
+			falhou(fmt.Sprintf("pin: %v", err))
+			return
+		}
+		acao := fmt.Sprintf("pinned %s in %s for %d s", req.MessageID, chat, dur)
+		if req.Unpin {
+			acao = fmt.Sprintf("unpinned %s in %s", req.MessageID, chat)
+		}
+		fmt.Println(acao)
+		json.NewEncoder(w).Encode(SendMessageResponse{Success: true, Message: acao, ID: resp.ID})
 	})
 
 	// Handler for checking numbers on WhatsApp (resolves the real JID, e.g. Brazilian numbers with or without the 9th digit)
