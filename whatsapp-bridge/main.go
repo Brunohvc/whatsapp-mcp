@@ -1178,6 +1178,7 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 
 		var req struct {
 			JID           string  `json:"jid"`
+			Name          *string `json:"name"`
 			JoinApproval  *bool   `json:"join_approval"`
 			AdminAddOnly  *bool   `json:"admin_add_only"`
 			AdminEditOnly *bool   `json:"admin_edit_only"`
@@ -1197,6 +1198,11 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 
 		ctx := context.Background()
 		var errs []string
+		if req.Name != nil {
+			if err := client.SetGroupName(ctx, jid, *req.Name); err != nil {
+				errs = append(errs, fmt.Sprintf("name: %v", err))
+			}
+		}
 		if req.Description != nil {
 			if err := client.SetGroupDescription(ctx, jid, *req.Description); err != nil {
 				errs = append(errs, fmt.Sprintf("description: %v", err))
